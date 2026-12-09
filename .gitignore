@@ -1,0 +1,18 @@
+# Build outputs
+build/
+build-wasm/
+dist-web/
+out/
+*.exe
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.wasm
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
