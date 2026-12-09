@@ -234,11 +234,139 @@ static void test_dither_and_gradients() {
     std::cout << "[PASS] dither_and_gradients\n";
 }
 
+static void test_dark_pixels_and_outlines() {
+    // 1. Opaque scene: bright cyan square on mid-tone slate background
+    ImageRGBA scene;
+    scene.width = 32;
+    scene.height = 32;
+    scene.pixels.resize(32 * 32 * 4, 255);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            size_t idx = (static_cast<size_t>(y) * 32 + static_cast<size_t>(x)) * 4;
+            bool inside = (x >= 10 && x < 22 && y >= 10 && y < 22);
+            scene.pixels[idx + 0] = inside ? 96  : 90;
+            scene.pixels[idx + 1] = inside ? 232 : 100;
+            scene.pixels[idx + 2] = inside ? 212 : 130;
+            scene.pixels[idx + 3] = 255;
+        }
+    }
+
+    // Alpha outline should not modify an opaque scene
+    ProcessOptions alpha_opts = make_process_options(ProcessPreset::RetroPixel);
+    alpha_opts.pixel_size = 1;
+    alpha_opts.dither = DitherMode::None;
+    alpha_opts.palette_mode = PaletteMode::Builtin;
+    alpha_opts.builtin_palette = BuiltinPalette::PICO8;
+    alpha_opts.add_outline = true;
+    alpha_opts.outline_mode = OutlineMode::Alpha;
+    alpha_opts.outline_color = { 10, 11, 12, 255 };
+    ProcessResult alpha_res = process_rgba(scene.pixels.data(), scene.width, scene.height, alpha_opts);
+    CHECK(alpha_res.ok, "alpha outline on opaque scene ok");
+    int alpha_outline_hits = 0;
+    for (size_t i = 0; i < alpha_res.output.pixels.size(); i += 4) {
+        if (alpha_res.output.pixels[i] == 10 && alpha_res.output.pixels[i + 1] == 11 && alpha_res.output.pixels[i + 2] == 12) {
+            ++alpha_outline_hits;
+        }
+    }
+    CHECK(alpha_outline_hits == 0, "alpha outline leaves opaque scene untouched");
+
+    // Edge outline should paint 1px outline along the square's darker exterior border
+    ProcessOptions edge_opts = alpha_opts;
+    edge_opts.outline_mode = OutlineMode::Edge;
+    edge_opts.outline_threshold = 0.18f;
+    ProcessResult edge_res = process_rgba(scene.pixels.data(), scene.width, scene.height, edge_opts);
+    CHECK(edge_res.ok, "edge outline on opaque scene ok");
+    size_t border_px = (10 * 32 + 9) * 4; // darker background pixel immediately left of bright square
+    size_t inner_px  = (15 * 32 + 15) * 4;
+    CHECK(edge_res.output.pixels[border_px + 0] == 10 &&
+          edge_res.output.pixels[border_px + 1] == 11 &&
+          edge_res.output.pixels[border_px + 2] == 12,
+          "edge outline applied to darker side of opaque boundary");
+    CHECK(!(edge_res.output.pixels[inner_px + 0] == 10 && edge_res.output.pixels[inner_px + 1] == 11),
+          "edge outline preserves bright interior");
+
+    // Sel-Out should darken boundary pixels while staying strictly within the palette
+    ProcessOptions sel_opts = edge_opts;
+    sel_opts.outline_mode = OutlineMode::SelOut;
+    ProcessResult sel_res = process_rgba(scene.pixels.data(), scene.width, scene.height, sel_opts);
+    CHECK(sel_res.ok, "sel-out outline ok");
+    CHECK(sel_res.palette.size() == 16, "sel-out stays strictly within PICO-8 palette");
+    int orig_border_luma = alpha_res.output.pixels[border_px + 0] + alpha_res.output.pixels[border_px + 1] + alpha_res.output.pixels[border_px + 2];
+    int sel_border_luma  = sel_res.output.pixels[border_px + 0] + sel_res.output.pixels[border_px + 1] + sel_res.output.pixels[border_px + 2];
+    CHECK(sel_border_luma < orig_border_luma, "sel-out darkens boundary pixel using darker palette shade");
+
+    // 2. Dark-preserving downsampling: thin 1px dark line across bright cyan field
+    ImageRGBA line_img;
+    line_img.width = 64;
+    line_img.height = 64;
+    line_img.pixels.resize(64 * 64 * 4, 255);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            size_t idx = (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 4;
+            bool on_line = (y == 32);
+            line_img.pixels[idx + 0] = on_line ? 20  : 100;
+            line_img.pixels[idx + 1] = on_line ? 22  : 230;
+            line_img.pixels[idx + 2] = on_line ? 34  : 210;
+            line_img.pixels[idx + 3] = 255;
+        }
+    }
+
+    for (SamplingMode sm : { SamplingMode::BoxArea, SamplingMode::ClusterMode }) {
+        ProcessOptions base_dp = make_process_options(ProcessPreset::RetroPixel);
+        base_dp.sampling = sm;
+        base_dp.pixel_size = 4;
+        base_dp.dither = DitherMode::None;
+        base_dp.max_colors = 8;
+        base_dp.dark_preserve = 0.0f;
+        ProcessResult r0 = process_rgba(line_img.pixels.data(), line_img.width, line_img.height, base_dp);
+
+        ProcessOptions strong_dp = base_dp;
+        strong_dp.dark_preserve = 1.0f;
+        ProcessResult r1 = process_rgba(line_img.pixels.data(), line_img.width, line_img.height, strong_dp);
+
+        CHECK(r0.ok && r1.ok, "dark_preserve runs ok");
+        size_t row_idx = (8 * 16 + 8) * 4; // row 32 / 4 = 8
+        int luma0 = r0.output.pixels[row_idx + 0] + r0.output.pixels[row_idx + 1] + r0.output.pixels[row_idx + 2];
+        int luma1 = r1.output.pixels[row_idx + 0] + r1.output.pixels[row_idx + 1] + r1.output.pixels[row_idx + 2];
+        CHECK(luma1 < luma0 - 150, "dark_preserve keeps thin dark line from washing out (luma0=" << luma0 << ", luma1=" << luma1 << ")");
+    }
+
+    // 3. Dark-only edge accent: deepens dark side of step edge without brightening bright side
+    ImageRGBA step_img;
+    step_img.width = 32;
+    step_img.height = 16;
+    step_img.pixels.resize(32 * 16 * 4, 255);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            size_t idx = (static_cast<size_t>(y) * 32 + static_cast<size_t>(x)) * 4;
+            uint8_t v = (x < 16) ? 100 : 210;
+            step_img.pixels[idx + 0] = v;
+            step_img.pixels[idx + 1] = v;
+            step_img.pixels[idx + 2] = v;
+            step_img.pixels[idx + 3] = 255;
+        }
+    }
+    ProcessOptions ed_opts = make_process_options(ProcessPreset::RetroPixel);
+    ed_opts.pixel_size = 1;
+    ed_opts.dither = DitherMode::None;
+    ed_opts.max_colors = 32;
+    ed_opts.adjust.edge_darken = 1.5f;
+    ProcessResult ed_res = process_rgba(step_img.pixels.data(), step_img.width, step_img.height, ed_opts);
+    CHECK(ed_res.ok, "edge_darken pass ok");
+    size_t dark_side = (8 * 32 + 15) * 4;
+    size_t bright_side = (8 * 32 + 16) * 4;
+    CHECK(ed_res.output.pixels[dark_side + 0] < 95, "edge_darken deepens dark side of step edge");
+    CHECK(ed_res.output.pixels[bright_side + 0] <= 212, "edge_darken does not create bright halo on bright side");
+
+    std::cout << "[PASS] dark_pixels_and_outlines\n";
+}
+
 int main() {
     test_palettes_io();
     test_grid_snap_exact_integer();
     test_grid_snap_drifted_ai_mixels();
     test_dither_and_gradients();
+    test_dark_pixels_and_outlines();
 
     if (failures > 0) {
         std::cerr << "\n" << failures << " test(s) FAILED.\n";

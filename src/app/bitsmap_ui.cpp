@@ -265,6 +265,7 @@ enum SliderId : int {
     SL_PIXEL_SIZE = 0,
     SL_X_OFFSET,
     SL_Y_OFFSET,
+    SL_DARK_PRESERVE,
     SL_MIN_CELL,
     SL_MAX_CELL,
     SL_SNAP_TOL,
@@ -273,6 +274,8 @@ enum SliderId : int {
     SL_CONTRAST,
     SL_SATURATION,
     SL_SHARPEN,
+    SL_EDGE_DARKEN,
+    SL_OUTLINE_THRESH,
     SL_GRAD_ANGLE
 };
 
@@ -839,6 +842,8 @@ void BitsmapUI::update_and_render(AppState& state,
                             state.opts.x_offset, -0.5f, 0.5f, "%+.2f", false);
                 emit_slider(SL_Y_OFFSET, CLAY_ID("SlYOff"), "SUBPIXEL Y OFFSET",
                             state.opts.y_offset, -0.5f, 0.5f, "%+.2f", false);
+                emit_slider(SL_DARK_PRESERVE, CLAY_ID("SlDarkPres"), "DARK PRESERVE",
+                            state.opts.dark_preserve, 0.0f, 1.0f, "%.2f", false);
             }
         }
     };
@@ -1042,6 +1047,8 @@ void BitsmapUI::update_and_render(AppState& state,
                         state.opts.adjust.saturation, 0.0f, 2.25f, "%.2f", false);
             emit_slider(SL_SHARPEN, CLAY_ID("SlSharp"), "SHARPEN",
                         state.opts.adjust.sharpen, 0.0f, 2.0f, "%.2f", false);
+            emit_slider(SL_EDGE_DARKEN, CLAY_ID("SlEdgeDark"), "DARK EDGES",
+                        state.opts.adjust.edge_darken, 0.0f, 2.0f, "%.2f", false);
 
             CLAY_AUTO_ID({
                 .layout = {
@@ -1055,6 +1062,36 @@ void BitsmapUI::update_and_render(AppState& state,
                               state.opts.add_outline)) {
                     state.opts.add_outline = !state.opts.add_outline;
                     state.mark_dirty();
+                }
+            }
+
+            if (state.opts.add_outline) {
+                CLAY_AUTO_ID({
+                    .layout = {
+                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .childGap = 4,
+                        .layoutDirection = CLAY_LEFT_TO_RIGHT
+                    }
+                }) {
+                    if (emit_pill(CLAY_ID("OutAlpha"), "ALPHA",
+                                  state.opts.outline_mode == bitsmap::OutlineMode::Alpha)) {
+                        state.opts.outline_mode = bitsmap::OutlineMode::Alpha;
+                        state.mark_dirty();
+                    }
+                    if (emit_pill(CLAY_ID("OutEdge"), "EDGE",
+                                  state.opts.outline_mode == bitsmap::OutlineMode::Edge)) {
+                        state.opts.outline_mode = bitsmap::OutlineMode::Edge;
+                        state.mark_dirty();
+                    }
+                    if (emit_pill(CLAY_ID("OutSel"), "SEL-OUT",
+                                  state.opts.outline_mode == bitsmap::OutlineMode::SelOut)) {
+                        state.opts.outline_mode = bitsmap::OutlineMode::SelOut;
+                        state.mark_dirty();
+                    }
+                }
+                if (state.opts.outline_mode != bitsmap::OutlineMode::Alpha) {
+                    emit_slider(SL_OUTLINE_THRESH, CLAY_ID("SlOutThr"), "EDGE THRESH",
+                                state.opts.outline_threshold, 0.05f, 0.60f, "%.2f", false);
                 }
             }
 

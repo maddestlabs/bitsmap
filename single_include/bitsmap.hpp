@@ -95,6 +95,12 @@ enum class ColorMetric : uint8_t {
     RGB                 // Linear/sRGB Euclidean distance
 };
 
+enum class OutlineMode : uint8_t {
+    Alpha = 0,          // 1px silhouette outline on transparent pixels adjacent to opaque sprite
+    Edge,               // 1px dark outline along strong perceptual (Oklab) edges (opaque scenes + sprites)
+    SelOut              // Selective/tinted 1px dark outline (hue-shifted darker palette shade per pixel)
+};
+
 enum class ProcessPreset : uint8_t {
     RetroPixel = 0,     // Balanced PixaTool / SLK_img2pixel style
     AiGridSnap,         // Auto-detect grid + snap mixels + Oklab quantize
@@ -110,6 +116,7 @@ struct AdjustOptions {
     float gamma      = 1.0f;    //  0.2 ..  3.0
     float hue_shift  = 0.0f;    // -180 .. +180 degrees
     float sharpen    = 0.0f;    //  0.0 ..  2.0 (unsharp mask)
+    float edge_darken = 0.0f;   //  0.0 ..  2.0 (dark-only valley/edge emphasis, no bright halos)
     float blur       = 0.0f;    //  0.0 ..  4.0 (Gaussian pre-blur radius)
     uint8_t alpha_threshold = 128; // Pixels below this alpha become fully transparent
 };
@@ -150,6 +157,7 @@ struct ProcessOptions {
     int target_h = 0;
     float x_offset = 0.0f; // -0.5 .. +0.5 cell sampling nudge
     float y_offset = 0.0f;
+    float dark_preserve = 0.0f; // 0.0 .. 1.0 dark/line-aware downsampling bias
 
     // Palette & dithering
     int max_colors = 16;
@@ -158,7 +166,9 @@ struct ProcessOptions {
 
     // Optional post-processing
     bool add_outline = false;
+    OutlineMode outline_mode = OutlineMode::Edge;
     ColorRGBA outline_color{ 16, 16, 24, 255 };
+    float outline_threshold = 0.22f; // 0.05 .. 0.60 Oklab perceptual edge threshold for Edge/SelOut
     int export_scale = 1; // Integer nearest-neighbor upscale factor (1 = native 1x pixel grid)
 
     AdjustOptions adjust{};
@@ -1848,6 +1858,28 @@ static void apply_pre_adjustments(ImageRGBA& img, const AdjustOptions& adj) {
         }
     }
 
+    if (adj.edge_darken > 0.01f) {
+        // Dark-only valley/edge emphasis in Oklab: deepens the dark side of high-contrast
+        // boundaries and thin dark strokes without introducing bright halos.
+        ImageRGBA blurred = gaussian_blur_rgba(img, 1.2f);
+        const float amt = std::clamp(adj.edge_darken, 0.0f, 2.0f);
+        for (size_t i = 0; i < img.pixels.size(); i += 4) {
+            if (img.pixels[i + 3] < adj.alpha_threshold) continue;
+            Oklab lab_orig = srgb_to_oklab({ img.pixels[i + 0], img.pixels[i + 1], img.pixels[i + 2], 255 });
+            Oklab lab_blur = srgb_to_oklab({ blurred.pixels[i + 0], blurred.pixels[i + 1], blurred.pixels[i + 2], 255 });
+            float valley = lab_blur.L - lab_orig.L;
+            if (valley > 0.02f) {
+                float d = valley - 0.02f;
+                lab_orig.L = std::max(0.0f, lab_orig.L - amt * d * 1.8f);
+                lab_orig.b -= amt * d * 0.06f; // subtle cool shift into shadow
+                ColorRGBA out = oklab_to_srgb(lab_orig, img.pixels[i + 3]);
+                img.pixels[i + 0] = out.r;
+                img.pixels[i + 1] = out.g;
+                img.pixels[i + 2] = out.b;
+            }
+        }
+    }
+
     const bool need_color_op =
         std::fabs(adj.brightness) > 1e-4f ||
         std::fabs(adj.contrast - 1.0f) > 1e-4f ||
@@ -1998,10 +2030,18 @@ static void compute_target_dims(int src_w, int src_h, const ProcessOptions& opts
     out_h = std::clamp(out_h, 1, 4096);
 }
 
+static inline float fast_perceptual_L(uint8_t r, uint8_t g, uint8_t b) {
+    float y = 0.2126f * srgb_to_linear_u8(r) +
+              0.7152f * srgb_to_linear_u8(g) +
+              0.0722f * srgb_to_linear_u8(b);
+    return std::cbrtf(y > 0.0f ? y : 0.0f);
+}
+
 static ImageRGBA resample_standard(const ImageRGBA& src,
                                    int out_w, int out_h,
                                    SamplingMode mode,
                                    float x_offset, float y_offset,
+                                   float dark_preserve,
                                    uint8_t alpha_threshold) {
     if (out_w == src.width && out_h == src.height &&
         std::fabs(x_offset) < 1e-4f && std::fabs(y_offset) < 1e-4f) {
@@ -2017,15 +2057,47 @@ static ImageRGBA resample_standard(const ImageRGBA& src,
     const float sy_scale = static_cast<float>(src.height) / static_cast<float>(out_h);
     const float x_off_px = std::clamp(x_offset, -0.5f, 0.5f) * sx_scale;
     const float y_off_px = std::clamp(y_offset, -0.5f, 0.5f) * sy_scale;
+    const float dp = std::clamp(dark_preserve, 0.0f, 1.0f);
 
     for (int gy = 0; gy < out_h; ++gy) {
         for (int gx = 0; gx < out_w; ++gx) {
             size_t dst = (static_cast<size_t>(gy) * static_cast<size_t>(out_w) + static_cast<size_t>(gx)) * 4;
 
+            int x0 = std::clamp(static_cast<int>(std::floor(gx * sx_scale + x_off_px)), 0, src.width - 1);
+            int y0 = std::clamp(static_cast<int>(std::floor(gy * sy_scale + y_off_px)), 0, src.height - 1);
+            int x1 = std::clamp(static_cast<int>(std::ceil((gx + 1) * sx_scale + x_off_px)), x0 + 1, src.width);
+            int y1 = std::clamp(static_cast<int>(std::ceil((gy + 1) * sy_scale + y_off_px)), y0 + 1, src.height);
+
             if (mode == SamplingMode::Nearest) {
                 int sx = std::clamp(static_cast<int>(std::floor((gx + 0.5f) * sx_scale + x_off_px)), 0, src.width - 1);
                 int sy = std::clamp(static_cast<int>(std::floor((gy + 0.5f) * sy_scale + y_off_px)), 0, src.height - 1);
                 const uint8_t* p = &src.pixels[(static_cast<size_t>(sy) * static_cast<size_t>(src.width) + static_cast<size_t>(sx)) * 4];
+                if (dp > 1e-3f && p[3] >= alpha_threshold) {
+                    float sum_L = 0.0f;
+                    float min_L = 2.0f;
+                    int opaque_cnt = 0;
+                    const uint8_t* darkest_p = p;
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const uint8_t* cp = &src.pixels[(static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4];
+                            if (cp[3] < alpha_threshold) continue;
+                            float L = fast_perceptual_L(cp[0], cp[1], cp[2]);
+                            sum_L += L;
+                            ++opaque_cnt;
+                            if (L < min_L) {
+                                min_L = L;
+                                darkest_p = cp;
+                            }
+                        }
+                    }
+                    if (opaque_cnt > 1) {
+                        float mean_L = sum_L / static_cast<float>(opaque_cnt);
+                        float dip_thresh = 0.08f + 0.22f * (1.0f - dp);
+                        if (mean_L - min_L > dip_thresh) {
+                            p = darkest_p;
+                        }
+                    }
+                }
                 out.pixels[dst + 0] = p[0];
                 out.pixels[dst + 1] = p[1];
                 out.pixels[dst + 2] = p[2];
@@ -2033,42 +2105,80 @@ static ImageRGBA resample_standard(const ImageRGBA& src,
                 continue;
             }
 
-            int x0 = std::clamp(static_cast<int>(std::floor(gx * sx_scale + x_off_px)), 0, src.width - 1);
-            int y0 = std::clamp(static_cast<int>(std::floor(gy * sy_scale + y_off_px)), 0, src.height - 1);
-            int x1 = std::clamp(static_cast<int>(std::ceil((gx + 1) * sx_scale + x_off_px)), x0 + 1, src.width);
-            int y1 = std::clamp(static_cast<int>(std::ceil((gy + 1) * sy_scale + y_off_px)), y0 + 1, src.height);
-
             if (mode == SamplingMode::BoxArea) {
-                float sr = 0, sg = 0, sb = 0;
-                int opaque_cnt = 0;
-                int total_cnt = 0;
-                for (int y = y0; y < y1; ++y) {
-                    for (int x = x0; x < x1; ++x) {
-                        const uint8_t* p = &src.pixels[(static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4];
-                        ++total_cnt;
-                        if (p[3] < alpha_threshold) continue;
-                        ++opaque_cnt;
-                        sr += srgb_to_linear_u8(p[0]);
-                        sg += srgb_to_linear_u8(p[1]);
-                        sb += srgb_to_linear_u8(p[2]);
+                if (dp <= 1e-3f) {
+                    float sr = 0, sg = 0, sb = 0;
+                    int opaque_cnt = 0;
+                    int total_cnt = 0;
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const uint8_t* p = &src.pixels[(static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4];
+                            ++total_cnt;
+                            if (p[3] < alpha_threshold) continue;
+                            ++opaque_cnt;
+                            sr += srgb_to_linear_u8(p[0]);
+                            sg += srgb_to_linear_u8(p[1]);
+                            sb += srgb_to_linear_u8(p[2]);
+                        }
                     }
-                }
-                if (opaque_cnt * 2 < total_cnt || opaque_cnt == 0) {
-                    out.pixels[dst + 3] = 0;
+                    if (opaque_cnt * 2 < total_cnt || opaque_cnt == 0) {
+                        out.pixels[dst + 3] = 0;
+                    } else {
+                        float inv = 1.0f / static_cast<float>(opaque_cnt);
+                        ColorRGBA c = linear_to_srgb({ sr * inv, sg * inv, sb * inv }, 255);
+                        out.pixels[dst + 0] = c.r;
+                        out.pixels[dst + 1] = c.g;
+                        out.pixels[dst + 2] = c.b;
+                        out.pixels[dst + 3] = 255;
+                    }
                 } else {
-                    float inv = 1.0f / static_cast<float>(opaque_cnt);
-                    ColorRGBA c = linear_to_srgb({ sr * inv, sg * inv, sb * inv }, 255);
-                    out.pixels[dst + 0] = c.r;
-                    out.pixels[dst + 1] = c.g;
-                    out.pixels[dst + 2] = c.b;
-                    out.pixels[dst + 3] = 255;
+                    struct CellPx { float lr, lg, lb, L; };
+                    std::vector<CellPx> list;
+                    list.reserve(static_cast<size_t>((x1 - x0) * (y1 - y0)));
+                    int total_cnt = 0;
+                    float sum_L = 0.0f;
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const uint8_t* p = &src.pixels[(static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4];
+                            ++total_cnt;
+                            if (p[3] < alpha_threshold) continue;
+                            float lr = srgb_to_linear_u8(p[0]);
+                            float lg = srgb_to_linear_u8(p[1]);
+                            float lb = srgb_to_linear_u8(p[2]);
+                            float lum = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                            float L = std::cbrtf(lum > 0.0f ? lum : 0.0f);
+                            sum_L += L;
+                            list.push_back({ lr, lg, lb, L });
+                        }
+                    }
+                    if (list.empty() || static_cast<int>(list.size()) * 2 < total_cnt) {
+                        out.pixels[dst + 3] = 0;
+                    } else {
+                        float mean_L = sum_L / static_cast<float>(list.size());
+                        float sr = 0, sg = 0, sb = 0, sw = 0;
+                        for (const auto& px : list) {
+                            float deficit = std::max(0.0f, mean_L - px.L);
+                            float w = (deficit > 0.05f) ? std::exp(dp * 9.0f * (deficit - 0.05f)) : 1.0f;
+                            sr += px.lr * w;
+                            sg += px.lg * w;
+                            sb += px.lb * w;
+                            sw += w;
+                        }
+                        float inv = 1.0f / std::max(1e-6f, sw);
+                        ColorRGBA c = linear_to_srgb({ sr * inv, sg * inv, sb * inv }, 255);
+                        out.pixels[dst + 0] = c.r;
+                        out.pixels[dst + 1] = c.g;
+                        out.pixels[dst + 2] = c.b;
+                        out.pixels[dst + 3] = 255;
+                    }
                 }
             } else {
                 // ClusterMode: dominant color bin in cell to preserve hard sprite outlines
-                struct BinPx { ColorRGBA rgb; uint16_t bin; };
+                struct BinPx { ColorRGBA rgb; uint16_t bin; float L; float w; };
                 std::vector<BinPx> list;
                 list.reserve(static_cast<size_t>((x1 - x0) * (y1 - y0)));
                 int total_cnt = 0;
+                float sum_L = 0.0f;
                 for (int y = y0; y < y1; ++y) {
                     for (int x = x0; x < x1; ++x) {
                         const uint8_t* p = &src.pixels[(static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4];
@@ -2076,33 +2186,46 @@ static ImageRGBA resample_standard(const ImageRGBA& src,
                         if (p[3] < alpha_threshold) continue;
                         ColorRGBA c{ p[0], p[1], p[2], 255 };
                         uint16_t bin = static_cast<uint16_t>(((c.r >> 4) << 8) | ((c.g >> 4) << 4) | (c.b >> 4));
-                        list.push_back({ c, bin });
+                        float L = (dp > 1e-3f) ? fast_perceptual_L(c.r, c.g, c.b) : 0.0f;
+                        sum_L += L;
+                        list.push_back({ c, bin, L, 1.0f });
                     }
                 }
                 if (list.empty() || static_cast<int>(list.size()) * 2 < total_cnt) {
                     out.pixels[dst + 3] = 0;
                 } else {
-                    uint16_t best_bin = list[0].bin;
-                    int best_cnt = 0;
-                    for (size_t i = 0; i < list.size(); ++i) {
-                        int cnt = 0;
-                        for (size_t j = 0; j < list.size(); ++j) {
-                            if (list[j].bin == list[i].bin) ++cnt;
+                    if (dp > 1e-3f) {
+                        float mean_L = sum_L / static_cast<float>(list.size());
+                        for (auto& bp : list) {
+                            float deficit = std::max(0.0f, mean_L - bp.L);
+                            bp.w = (deficit > 0.05f) ? std::exp(dp * 9.0f * (deficit - 0.05f)) : 1.0f;
                         }
-                        if (cnt > best_cnt) {
-                            best_cnt = cnt;
+                    }
+                    uint16_t best_bin = list[0].bin;
+                    float best_weight = -1.0f;
+                    for (size_t i = 0; i < list.size(); ++i) {
+                        float wsum = 0.0f;
+                        for (size_t j = 0; j < list.size(); ++j) {
+                            if (list[j].bin == list[i].bin) wsum += list[j].w;
+                        }
+                        if (wsum > best_weight) {
+                            best_weight = wsum;
                             best_bin = list[i].bin;
                         }
                     }
-                    uint32_t sr = 0, sg = 0, sb = 0, n = 0;
+                    float sr = 0, sg = 0, sb = 0, sw = 0;
                     for (const auto& bp : list) {
                         if (bp.bin == best_bin) {
-                            sr += bp.rgb.r; sg += bp.rgb.g; sb += bp.rgb.b; ++n;
+                            sr += bp.rgb.r * bp.w;
+                            sg += bp.rgb.g * bp.w;
+                            sb += bp.rgb.b * bp.w;
+                            sw += bp.w;
                         }
                     }
-                    out.pixels[dst + 0] = static_cast<uint8_t>((sr + n / 2) / n);
-                    out.pixels[dst + 1] = static_cast<uint8_t>((sg + n / 2) / n);
-                    out.pixels[dst + 2] = static_cast<uint8_t>((sb + n / 2) / n);
+                    float inv = 1.0f / std::max(1e-6f, sw);
+                    out.pixels[dst + 0] = float_to_u8((sr * inv) / 255.0f);
+                    out.pixels[dst + 1] = float_to_u8((sg * inv) / 255.0f);
+                    out.pixels[dst + 2] = float_to_u8((sb * inv) / 255.0f);
                     out.pixels[dst + 3] = 255;
                 }
             }
@@ -2111,52 +2234,213 @@ static ImageRGBA resample_standard(const ImageRGBA& src,
     return out;
 }
 
-static void apply_sprite_outline(ImageRGBA& img,
-                                 std::vector<uint8_t>& indexed,
-                                 std::vector<ColorRGBA>& palette,
-                                 ColorRGBA outline_color) {
-    const int w = img.width;
-    const int h = img.height;
-    if (w <= 0 || h <= 0) return;
-
-    // Locate or append outline color in palette
-    int outline_idx = -1;
+static int ensure_outline_color_in_palette(std::vector<ColorRGBA>& palette, ColorRGBA outline_color) {
     for (int i = 0; i < static_cast<int>(palette.size()); ++i) {
         if (palette[i].r == outline_color.r &&
             palette[i].g == outline_color.g &&
             palette[i].b == outline_color.b) {
-            outline_idx = i;
-            break;
+            return i;
         }
     }
-    if (outline_idx < 0 && palette.size() < 256) {
-        outline_idx = static_cast<int>(palette.size());
+    if (palette.size() < 256) {
+        int idx = static_cast<int>(palette.size());
         palette.push_back({ outline_color.r, outline_color.g, outline_color.b, 255 });
-    } else if (outline_idx < 0) {
-        outline_idx = 0;
+        return idx;
+    }
+    return 0;
+}
+
+static int find_selout_palette_index(Oklab base_lab,
+                                     float max_L,
+                                     const std::vector<PaletteEntry>& pal) {
+    if (pal.empty()) return 0;
+    // Target a darker, subtly cooler shadow shade (classic pixel-art hue shifting)
+    Oklab target{
+        std::max(0.04f, base_lab.L * 0.42f - 0.10f),
+        base_lab.a * 0.90f,
+        base_lab.b * 0.90f - 0.025f
+    };
+
+    int best_darker = -1;
+    float best_darker_d = std::numeric_limits<float>::max();
+    int darkest_idx = 0;
+    float darkest_L = pal[0].lab.L;
+    float darkest_d = oklab_dist_sq(target, pal[0].lab);
+
+    for (int i = 0; i < static_cast<int>(pal.size()); ++i) {
+        float d = oklab_dist_sq(target, pal[i].lab);
+        if (pal[i].lab.L < max_L - 0.04f) {
+            if (d < best_darker_d) {
+                best_darker_d = d;
+                best_darker = i;
+            }
+        }
+        if (pal[i].lab.L < darkest_L - 1e-4f ||
+            (std::fabs(pal[i].lab.L - darkest_L) <= 1e-4f && d < darkest_d)) {
+            darkest_L = pal[i].lab.L;
+            darkest_d = d;
+            darkest_idx = i;
+        }
+    }
+    return (best_darker >= 0) ? best_darker : darkest_idx;
+}
+
+static void apply_outline(ImageRGBA& img,
+                          const ImageRGBA& gridded,
+                          std::vector<uint8_t>& indexed,
+                          std::vector<ColorRGBA>& palette,
+                          OutlineMode mode,
+                          ColorRGBA outline_color,
+                          float threshold) {
+    const int w = img.width;
+    const int h = img.height;
+    if (w <= 0 || h <= 0) return;
+
+    const size_t n_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const std::vector<PaletteEntry> pal_entries = prepare_palette(palette);
+
+    // Precompute Oklab on the pre-dithered gridded image so dither patterns don't create false edges
+    std::vector<Oklab> grid_lab;
+    std::vector<uint8_t> orig_opaque(n_px, 0);
+    for (size_t i = 0; i < n_px; ++i) {
+        orig_opaque[i] = (img.pixels[i * 4 + 3] > 0) ? 1 : 0;
     }
 
-    std::vector<uint8_t> mask(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
-            if (img.pixels[idx * 4 + 3] > 0) continue;
-            bool adj = false;
-            if (x > 0     && img.pixels[(idx - 1) * 4 + 3] > 0) adj = true;
-            if (x + 1 < w && img.pixels[(idx + 1) * 4 + 3] > 0) adj = true;
-            if (y > 0     && img.pixels[(idx - w) * 4 + 3] > 0) adj = true;
-            if (y + 1 < h && img.pixels[(idx + w) * 4 + 3] > 0) adj = true;
-            if (adj) mask[idx] = 1;
+    const bool need_lab = (mode == OutlineMode::Edge || mode == OutlineMode::SelOut);
+    if (need_lab && gridded.width == w && gridded.height == h) {
+        grid_lab.resize(n_px);
+        for (size_t i = 0; i < n_px; ++i) {
+            const uint8_t* p = &gridded.pixels[i * 4];
+            grid_lab[i] = srgb_to_oklab({ p[0], p[1], p[2], 255 });
         }
     }
 
-    for (size_t idx = 0; idx < mask.size(); ++idx) {
-        if (!mask[idx]) continue;
+    int flat_outline_idx = -1;
+    auto paint_flat = [&](size_t idx) {
+        if (flat_outline_idx < 0) {
+            flat_outline_idx = ensure_outline_color_in_palette(palette, outline_color);
+        }
         img.pixels[idx * 4 + 0] = outline_color.r;
         img.pixels[idx * 4 + 1] = outline_color.g;
         img.pixels[idx * 4 + 2] = outline_color.b;
         img.pixels[idx * 4 + 3] = 255;
-        indexed[idx] = static_cast<uint8_t>(outline_idx & 0xFF);
+        indexed[idx] = static_cast<uint8_t>(flat_outline_idx & 0xFF);
+    };
+
+    auto paint_pal_idx = [&](size_t idx, int p_idx) {
+        const ColorRGBA& c = palette[static_cast<size_t>(p_idx)];
+        img.pixels[idx * 4 + 0] = c.r;
+        img.pixels[idx * 4 + 1] = c.g;
+        img.pixels[idx * 4 + 2] = c.b;
+        img.pixels[idx * 4 + 3] = 255;
+        indexed[idx] = static_cast<uint8_t>(p_idx & 0xFF);
+    };
+
+    // Pass 1: Alpha-silhouette outline (transparent pixels adjacent to opaque sprite pixels)
+    std::vector<uint8_t> alpha_mask(n_px, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (orig_opaque[idx]) continue;
+            bool adj = false;
+            if (x > 0     && orig_opaque[idx - 1]) adj = true;
+            if (x + 1 < w && orig_opaque[idx + 1]) adj = true;
+            if (y > 0     && orig_opaque[idx - w]) adj = true;
+            if (y + 1 < h && orig_opaque[idx + w]) adj = true;
+            if (adj) alpha_mask[idx] = 1;
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (!alpha_mask[idx]) continue;
+            if (mode == OutlineMode::SelOut && !grid_lab.empty() && !pal_entries.empty()) {
+                Oklab avg{ 0.0f, 0.0f, 0.0f };
+                int cnt = 0;
+                auto accum = [&](size_t n_idx) {
+                    if (!orig_opaque[n_idx]) return;
+                    avg.L += grid_lab[n_idx].L;
+                    avg.a += grid_lab[n_idx].a;
+                    avg.b += grid_lab[n_idx].b;
+                    ++cnt;
+                };
+                if (x > 0)     accum(idx - 1);
+                if (x + 1 < w) accum(idx + 1);
+                if (y > 0)     accum(idx - w);
+                if (y + 1 < h) accum(idx + w);
+                if (cnt > 0) {
+                    avg.L /= static_cast<float>(cnt);
+                    avg.a /= static_cast<float>(cnt);
+                    avg.b /= static_cast<float>(cnt);
+                }
+                int p_idx = find_selout_palette_index(avg, avg.L, pal_entries);
+                paint_pal_idx(idx, p_idx);
+            } else {
+                paint_flat(idx);
+            }
+        }
+    }
+
+    // Pass 2: Internal perceptual edge outline (for opaque scenes & internal sprite contours)
+    if ((mode == OutlineMode::Edge || mode == OutlineMode::SelOut) && !grid_lab.empty()) {
+        const float thresh = std::clamp(threshold, 0.04f, 0.80f);
+        const float thresh_sq = thresh * thresh;
+        std::vector<uint8_t> edge_mask(n_px, 0);
+        std::vector<Oklab> neighbor_lab(n_px);
+
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                if (!orig_opaque[idx]) continue;
+                const Oklab& lp = grid_lab[idx];
+                float best_d_sq = 0.0f;
+                Oklab best_nb = lp;
+
+                auto check_nb = [&](size_t n_idx) {
+                    if (!orig_opaque[n_idx]) return;
+                    const Oklab& lq = grid_lab[n_idx];
+                    float d_sq = oklab_dist_sq(lp, lq);
+                    if (d_sq < thresh_sq) return;
+                    // Paint only the darker side of each boundary for a crisp 1px line
+                    bool is_darker = (lp.L < lq.L - 1e-4f) ||
+                                     (std::fabs(lp.L - lq.L) <= 1e-4f && idx < n_idx);
+                    if (is_darker && d_sq > best_d_sq) {
+                        best_d_sq = d_sq;
+                        best_nb = lq;
+                    }
+                };
+
+                if (x > 0)     check_nb(idx - 1);
+                if (x + 1 < w) check_nb(idx + 1);
+                if (y > 0)     check_nb(idx - w);
+                if (y + 1 < h) check_nb(idx + w);
+
+                if (best_d_sq >= thresh_sq) {
+                    edge_mask[idx] = 1;
+                    neighbor_lab[idx] = best_nb;
+                }
+            }
+        }
+
+        for (size_t idx = 0; idx < n_px; ++idx) {
+            if (!edge_mask[idx]) continue;
+            if (mode == OutlineMode::SelOut && !pal_entries.empty()) {
+                // Blend chroma slightly with the brighter framed neighbor for cohesive Sel-Out tinting
+                const Oklab& lp = grid_lab[idx];
+                const Oklab& lq = neighbor_lab[idx];
+                Oklab base{
+                    lp.L,
+                    lp.a * 0.65f + lq.a * 0.35f,
+                    lp.b * 0.65f + lq.b * 0.35f
+                };
+                float mapped_L = pal_entries[std::min<size_t>(indexed[idx], pal_entries.size() - 1)].lab.L;
+                int p_idx = find_selout_palette_index(base, std::min(mapped_L, lp.L + 0.05f), pal_entries);
+                paint_pal_idx(idx, p_idx);
+            } else {
+                paint_flat(idx);
+            }
+        }
     }
 }
 
@@ -2206,6 +2490,7 @@ static ProcessResult run_pipeline(ImageRGBA working, const ProcessOptions& opts,
         gridded = resample_standard(
             working, out_w, out_h,
             opts.sampling, opts.x_offset, opts.y_offset,
+            opts.dark_preserve,
             opts.adjust.alpha_threshold
         );
         res.detected_cell_x = static_cast<float>(working.width) / static_cast<float>(out_w);
@@ -2245,7 +2530,8 @@ static ProcessResult run_pipeline(ImageRGBA working, const ProcessOptions& opts,
 
     // Stage 6: Post-FX & Output
     if (opts.add_outline) {
-        apply_sprite_outline(mapped, res.indexed, res.palette, opts.outline_color);
+        apply_outline(mapped, gridded, res.indexed, res.palette,
+                      opts.outline_mode, opts.outline_color, opts.outline_threshold);
     }
 
     int scale = std::clamp(opts.export_scale, 1, 32);

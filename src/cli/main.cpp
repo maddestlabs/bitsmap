@@ -190,9 +190,13 @@ Pre-Adjust & Post-FX:
   --gamma <F>               0.2..3.0
   --hue <deg>               -180..180
   --sharpen <F>             0.0..2.0
+  --edge-darken <F>         0.0..2.0 (dark-only edge/valley emphasis, no bright halos)
+  --dark-preserve <F>       0.0..1.0 (dark/line-aware downsampling bias)
   --blur <F>                0.0..4.0
   --alpha-threshold <0..255>
-  --outline [RRGGBB]        Add 1px sprite outline (optional hex color)
+  --outline [RRGGBB]        Add 1px outline (optional hex color)
+  --outline-mode <mode>     alpha | edge | selout (default: edge)
+  --outline-threshold <F>   0.04..0.80 Oklab edge threshold for edge/selout (default: 0.22)
   --scale <N>               Integer nearest-neighbor export upscale (1..32)
 
 Examples:
@@ -440,6 +444,10 @@ int main(int argc, char** argv) {
             opts.adjust.hue_shift = std::stof(require_arg(i, "--hue"));
         } else if (arg == "--sharpen") {
             opts.adjust.sharpen = std::stof(require_arg(i, "--sharpen"));
+        } else if (arg == "--edge-darken") {
+            opts.adjust.edge_darken = std::clamp(std::stof(require_arg(i, "--edge-darken")), 0.0f, 2.0f);
+        } else if (arg == "--dark-preserve") {
+            opts.dark_preserve = std::clamp(std::stof(require_arg(i, "--dark-preserve")), 0.0f, 1.0f);
         } else if (arg == "--blur") {
             opts.adjust.blur = std::stof(require_arg(i, "--blur"));
         } else if (arg == "--alpha-threshold") {
@@ -453,6 +461,18 @@ int main(int argc, char** argv) {
                     ++i;
                 }
             }
+        } else if (arg == "--outline-mode") {
+            std::string v = to_lower(require_arg(i, "--outline-mode"));
+            opts.add_outline = true;
+            if (v == "alpha" || v == "sprite") opts.outline_mode = bitsmap::OutlineMode::Alpha;
+            else if (v == "edge" || v == "ink") opts.outline_mode = bitsmap::OutlineMode::Edge;
+            else if (v == "selout" || v == "sel-out" || v == "tinted") opts.outline_mode = bitsmap::OutlineMode::SelOut;
+            else {
+                std::cerr << "[ERROR] Unknown outline mode: " << v << " (use alpha, edge, or selout)\n";
+                return 1;
+            }
+        } else if (arg == "--outline-threshold") {
+            opts.outline_threshold = std::clamp(std::stof(require_arg(i, "--outline-threshold")), 0.04f, 0.80f);
         } else if (arg == "--scale") {
             opts.export_scale = std::clamp(std::stoi(require_arg(i, "--scale")), 1, 32);
         } else if (!arg.empty() && arg[0] != '-' && input_path.empty()) {

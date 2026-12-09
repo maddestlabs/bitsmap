@@ -81,6 +81,12 @@ enum class ColorMetric : uint8_t {
     RGB                 // Linear/sRGB Euclidean distance
 };
 
+enum class OutlineMode : uint8_t {
+    Alpha = 0,          // 1px silhouette outline on transparent pixels adjacent to opaque sprite
+    Edge,               // 1px dark outline along strong perceptual (Oklab) edges (opaque scenes + sprites)
+    SelOut              // Selective/tinted 1px dark outline (hue-shifted darker palette shade per pixel)
+};
+
 enum class ProcessPreset : uint8_t {
     RetroPixel = 0,     // Balanced PixaTool / SLK_img2pixel style
     AiGridSnap,         // Auto-detect grid + snap mixels + Oklab quantize
@@ -96,6 +102,7 @@ struct AdjustOptions {
     float gamma      = 1.0f;    //  0.2 ..  3.0
     float hue_shift  = 0.0f;    // -180 .. +180 degrees
     float sharpen    = 0.0f;    //  0.0 ..  2.0 (unsharp mask)
+    float edge_darken = 0.0f;   //  0.0 ..  2.0 (dark-only valley/edge emphasis, no bright halos)
     float blur       = 0.0f;    //  0.0 ..  4.0 (Gaussian pre-blur radius)
     uint8_t alpha_threshold = 128; // Pixels below this alpha become fully transparent
 };
@@ -136,6 +143,7 @@ struct ProcessOptions {
     int target_h = 0;
     float x_offset = 0.0f; // -0.5 .. +0.5 cell sampling nudge
     float y_offset = 0.0f;
+    float dark_preserve = 0.0f; // 0.0 .. 1.0 dark/line-aware downsampling bias
 
     // Palette & dithering
     int max_colors = 16;
@@ -144,7 +152,9 @@ struct ProcessOptions {
 
     // Optional post-processing
     bool add_outline = false;
+    OutlineMode outline_mode = OutlineMode::Edge;
     ColorRGBA outline_color{ 16, 16, 24, 255 };
+    float outline_threshold = 0.22f; // 0.05 .. 0.60 Oklab perceptual edge threshold for Edge/SelOut
     int export_scale = 1; // Integer nearest-neighbor upscale factor (1 = native 1x pixel grid)
 
     AdjustOptions adjust{};
